@@ -1,0 +1,14 @@
+[project]
+name = "new-cloudflare"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "cloudflare>=4.3.1",
+    "dotenv>=0.9.9",
+    "mcp[cli]>=1.26.0",
+    "netmiko>=4.6.0",
+    "nornir[all]>=3.5.0",
+    "requests>=2.32.5",
+]
