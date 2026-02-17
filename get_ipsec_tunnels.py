@@ -43,7 +43,7 @@ try:
             print(f"* CloudFlare AnyCast IP: {tunnel['cloudflare_endpoint']},\
                    Name: {tunnel['name']}, Cust_Endpoint: {tunnel['customer_endpoint']}, Description: {tunnel['description']}")
     else:
-        print("No Magic WAN routes found for this account.")
+        print("No Magic WAN IPSEC tunnels found for this account.")
 
 except Exception as e:
     print(f"An error occurred: {e}")

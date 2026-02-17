@@ -4,6 +4,9 @@ Connects to routers via SSH and runs show commands to diagnose tunnel health.
 """
 
 import os
+from pathlib import Path
+
+import yaml
 from dotenv import load_dotenv
 
 try:
@@ -15,38 +18,55 @@ except ImportError:
 
 load_dotenv()
 
-# Router configurations - add your routers here
-# Format: name -> connection parameters
-ROUTERS = {
-    "COH-BRANCH2-RTR02": {
-        "device_type": "cisco_ios",  # or cisco_xe for IOS-XE
-        "host": os.getenv("COH_BRANCH2_RTR02_HOST", ""),
-        "username": os.getenv("ROUTER_USERNAME", ""),
-        "password": os.getenv("ROUTER_PASSWORD", ""),
-        "secret": os.getenv("ROUTER_ENABLE_SECRET", ""),  # enable password if needed
-        "port": int(os.getenv("ROUTER_SSH_PORT", "22")),
-    },
-    "CFA-ZTNA-RTR02": {
-        "device_type": "cisco_ios",
-        "host": os.getenv("CFA_ZTNA_RTR02_HOST", ""),
-        "username": os.getenv("ROUTER_USERNAME", ""),
-        "password": os.getenv("ROUTER_PASSWORD", ""),
-        "secret": os.getenv("ROUTER_ENABLE_SECRET", ""),
-        "port": int(os.getenv("ROUTER_SSH_PORT", "22")),
-    },
-}
+INVENTORY_FILE = Path(__file__).parent / "routers.yaml"
 
-# Commands to run for IPSec tunnel diagnostics
+
+def load_routers() -> dict:
+    """Load router inventory from routers.yaml, inject credentials from .env."""
+    if not INVENTORY_FILE.exists():
+        print(f"Error: {INVENTORY_FILE} not found.")
+        print("Create it with router entries. See routers.yaml comments for format.")
+        exit(1)
+
+    with open(INVENTORY_FILE) as f:
+        data = yaml.safe_load(f)
+
+    routers = {}
+    for entry in data.get("routers", []):
+        name = entry["name"]
+        routers[name] = {
+            "device_type": entry.get("device_type", "cisco_ios"),
+            "host": entry["host"],
+            "username": os.getenv("ROUTER_USERNAME", ""),
+            "password": os.getenv("ROUTER_PASSWORD", ""),
+            "secret": os.getenv("ROUTER_ENABLE_SECRET", ""),
+            "port": entry.get("port", int(os.getenv("ROUTER_SSH_PORT", "22"))),
+            "zone": entry.get("zone"),
+        }
+
+    return routers
+
+# General commands (not per-peer)
 TUNNEL_COMMANDS = [
-    ("show crypto isakmp sa", "IKE Phase 1 (ISAKMP) Security Associations"),
-    ("show crypto ipsec sa summary", "IPSec Phase 2 Summary"),
     ("show crypto session", "Crypto Session Overview"),
     ("show ip interface brief | include Tunnel", "Tunnel Interfaces Status"),
-    ("show crypto isakmp peer", "ISAKMP Peer Status"),
 ]
 
 
-def check_router(name: str, params: dict) -> dict:
+def build_peer_commands(inventory_data: dict, zone: str) -> list[tuple[str, str]]:
+    """Build per-peer show commands for the Cloudflare endpoints in a given zone."""
+    endpoints = inventory_data.get("cloudflare", {}).get(zone, {})
+    commands = []
+    for name, ip in endpoints.items():
+        commands.append(
+            (f"show crypto ikev2 sa remote {ip}", f"IKEv2 SA — {name} ({ip})")
+        )
+        commands.append(
+            (f"show crypto ipsec sa peer {ip}", f"IPSec SA — {name} ({ip})")
+        )
+    return commands
+
+def check_router(name: str, params: dict, peer_commands: list[tuple[str, str]]) -> dict:
     """Connect to a router and run tunnel diagnostic commands."""
     results = {
         "name": name,
@@ -66,6 +86,8 @@ def check_router(name: str, params: dict) -> dict:
         results["error"] = "Missing credentials"
         return results
 
+    all_commands = TUNNEL_COMMANDS + peer_commands
+
     try:
         print(f"Connecting to {name} ({params['host']})...")
         connection = ConnectHandler(**params)
@@ -76,7 +98,7 @@ def check_router(name: str, params: dict) -> dict:
 
         results["status"] = "connected"
 
-        for command, description in TUNNEL_COMMANDS:
+        for command, description in all_commands:
             try:
                 output = connection.send_command(command, read_timeout=30)
                 results["outputs"][command] = {
@@ -130,27 +152,22 @@ def main():
     print("Cisco Router IPSec Tunnel Check")
     print("=" * 70)
 
-    # Check which routers are configured
-    configured = [name for name, params in ROUTERS.items() if params["host"]]
+    with open(INVENTORY_FILE) as f:
+        inventory_data = yaml.safe_load(f)
 
-    if not configured:
-        print("\nNo routers configured. Please set these environment variables in .env:\n")
-        print("  # Router hostnames/IPs")
-        print("  COH_BRANCH2_RTR02_HOST=192.168.x.x")
-        print("  CFA_ZTNA_RTR02_HOST=192.168.x.x")
-        print("")
-        print("  # SSH credentials (shared across routers)")
-        print("  ROUTER_USERNAME=admin")
-        print("  ROUTER_PASSWORD=your_password")
-        print("  ROUTER_ENABLE_SECRET=enable_password  # optional")
-        print("  ROUTER_SSH_PORT=22  # optional, defaults to 22")
+    routers = load_routers()
+
+    if not routers:
+        print("\nNo routers found in routers.yaml.")
         return
 
-    print(f"\nConfigured routers: {', '.join(configured)}")
+    print(f"\nConfigured routers: {', '.join(routers.keys())}")
 
     all_results = []
-    for name, params in ROUTERS.items():
-        results = check_router(name, params)
+    for name, params in routers.items():
+        zone = params.pop("zone", None)
+        peer_commands = build_peer_commands(inventory_data, zone) if zone else []
+        results = check_router(name, params, peer_commands)
         all_results.append(results)
         print_results(results)
 
