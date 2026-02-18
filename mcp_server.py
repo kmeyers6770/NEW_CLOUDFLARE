@@ -7,6 +7,7 @@ Exposes tools for:
 - Listing routes
 - Showing tunnels with associated routes
 - Looking up routes by IP or network
+- Validating tunnel state (Cloudflare vs on-premise routers)
 """
 
 import os
@@ -17,6 +18,14 @@ from mcp.server.fastmcp import FastMCP
 
 from cloudflare import Cloudflare
 from dotenv import load_dotenv
+
+from validate_tunnels import (
+    fetch_cf_tunnel_health,
+    build_cf_tunnel_map,
+    build_routes_by_tunnel,
+    validate,
+    load_inventory,
+)
 
 load_dotenv()
 
@@ -302,6 +311,102 @@ def route_lookup(ip_or_network: str) -> str:
 
     except Exception as e:
         return f"Error: {e}"
+
+
+@mcp.tool()
+def validate_tunnels() -> str:
+    """
+    Validate IPsec tunnels by comparing Cloudflare API state with on-premise Cisco router state.
+
+    Fetches tunnel config and health from Cloudflare, SSHes to each router (from routers.yaml)
+    to check IKEv2/IPsec SA status, then reports whether both sides agree.
+    Includes routes associated with each tunnel.
+    """
+    if not CLOUDFLARE_ACCOUNT_ID:
+        return "Error: CLOUDFLARE_ACCOUNT_ID environment variable not set."
+
+    try:
+        # Fetch Cloudflare data (reuse existing helpers)
+        cf_tunnels = fetch_tunnels_raw()
+        cf_health = fetch_cf_tunnel_health()
+        cf_routes = fetch_routes_raw()
+        routes_by_tunnel = build_routes_by_tunnel(cf_tunnels, cf_routes)
+
+        # Load router inventory and validate
+        inventory = load_inventory()
+        results = validate(inventory, cf_tunnels, cf_health, routes_by_tunnel)
+
+        # Format output as text
+        output = []
+        output.append("TUNNEL VALIDATION: Cloudflare vs On-Premise")
+        output.append("=" * 70)
+
+        for r in results:
+            output.append(f"\nRouter: {r['router']}")
+            if r.get("host"):
+                output.append(f"Host: {r['host']}")
+            output.append(f"Status: {r['status']}")
+            output.append("=" * 70)
+
+            if r["error"]:
+                output.append(f"  Error: {r['error']}")
+                continue
+
+            for t in r["tunnels"]:
+                mismatch = "MISMATCH" in t["verdict"]
+                indicator = "!!!" if mismatch else "   "
+                output.append(f"\n{indicator} Tunnel: {t['tunnel_name']}")
+                output.append(f"    ISP:              {t['isp']}")
+                output.append(f"    CF Endpoint:      {t['cf_endpoint']}")
+                output.append(f"    Cloudflare Health: {t['cf_health']}")
+                output.append(f"    Router IKEv2:     {t['router_ikev2']}")
+                output.append(f"    Router IPsec:     {t['router_ipsec']}")
+                output.append(f"    Verdict:          {t['verdict']}")
+                routes = t.get("routes", [])
+                if routes:
+                    output.append(f"    Routes ({len(routes)}):")
+                    for route in routes:
+                        prefix = route.get("prefix", "N/A")
+                        priority = route.get("priority", "N/A")
+                        desc = route.get("description", "")
+                        desc_str = f" — {desc}" if desc else ""
+                        output.append(f"      - {prefix} (priority: {priority}){desc_str}")
+                else:
+                    output.append(f"    Routes: None")
+
+        # Summary
+        output.append("\n" + "=" * 70)
+        output.append("VALIDATION SUMMARY")
+        output.append("=" * 70)
+
+        total = 0
+        matches = 0
+        mismatches = 0
+        errors = 0
+
+        for r in results:
+            if r["error"]:
+                errors += 1
+                output.append(f"  ! {r['router']}: {r['error']}")
+                continue
+            for t in r["tunnels"]:
+                total += 1
+                if "MATCH" in t["verdict"] and "MISMATCH" not in t["verdict"]:
+                    matches += 1
+                else:
+                    mismatches += 1
+                    output.append(f"  ! {r['router']} / {t['tunnel_name']}: {t['verdict']}")
+
+        output.append(f"\n  Tunnels checked: {total}")
+        output.append(f"  Matches:         {matches}")
+        output.append(f"  Mismatches:      {mismatches}")
+        if errors:
+            output.append(f"  Router errors:   {errors}")
+
+        return "\n".join(output)
+
+    except Exception as e:
+        return f"Error running validation: {e}"
 
 
 if __name__ == "__main__":
